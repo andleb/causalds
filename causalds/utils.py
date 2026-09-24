@@ -1,22 +1,114 @@
 # Collection of random utils for the CausalDS library
 
+import hashlib
 import json
 import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import networkx as nx
 import numpy as np
 import yaml
 from omegaconf import OmegaConf
+from scipy.special import expit
 
 logger = logging.getLogger(__name__)
 
 UINT32_SEED_MODULUS = 2**32
+
+
+class RequestPacer:
+    """Space request starts across threads and share server cooldowns."""
+
+    def __init__(self, requests_per_minute: float):
+        if not math.isfinite(requests_per_minute) or requests_per_minute <= 0:
+            raise ValueError("requests_per_minute must be finite and positive")
+        self.interval = 60.0 / requests_per_minute
+        self._next_start = 0.0
+        self._lock = Lock()
+
+    def wait(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                delay = self._next_start - now
+                if delay <= 0:
+                    self._next_start = now + self.interval
+                    return
+            # Recheck after waking: another request may have extended the
+            # cooldown while this thread was waiting.
+            time.sleep(delay)
+
+    def pause(self, seconds: float) -> None:
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Cooldown seconds must be finite and nonnegative")
+        with self._lock:
+            self._next_start = max(self._next_start, time.monotonic() + seconds)
+
+
+def get_provider_refusal(response: dict) -> dict | None:
+    """Extract an explicit refusal from an OpenAI-compatible chat response.
+
+    Inspect provider metadata, never infer a refusal from answer text or a
+    benchmark's statistical abstention. A filtered response can still contain
+    tool calls, including incomplete commands.
+    """
+    choices = response.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    message = choice.get("message") or {}
+    choice_fields = choice.get("provider_specific_fields") or {}
+    message_fields = message.get("provider_specific_fields") or {}
+    finish_reason = choice.get("finish_reason")
+    native_finish_reason = choice.get("native_finish_reason") or choice_fields.get(
+        "native_finish_reason"
+    )
+    refusal = message.get("refusal") or message_fields.get("refusal")
+    if (
+        finish_reason != "content_filter"
+        and native_finish_reason != "refusal"
+        and not refusal
+    ):
+        return None
+    return {
+        "response_id": response.get("id"),
+        "provider": response.get("provider"),
+        "model": response.get("model"),
+        "finish_reason": finish_reason,
+        "native_finish_reason": native_finish_reason,
+        "refusal": refusal,
+        "tool_call_count": len(message.get("tool_calls") or []),
+    }
+
+
+def sha256_file(path: Union[str, Path]) -> str:
+    """Hash a file's contents without loading the whole file into memory."""
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def sha256_text(value: str) -> str:
+    """Hash text as UTF-8 bytes."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def sha256_json(payload: Any) -> str:
+    """Hash canonical JSON, independent of dictionary insertion order."""
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def normalize_random_seed(seed: Optional[int]) -> Optional[int]:
@@ -638,7 +730,7 @@ def parse_llm_output(
 
 
 def sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-x))
+    return expit(x)
 
 
 def softsign(x):
@@ -650,7 +742,7 @@ def tanh(x):
 
 
 def softplus(x):
-    return np.log1p(np.exp(x))
+    return np.logaddexp(0.0, x)
 
 
 def ensure_list(x):

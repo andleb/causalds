@@ -1,8 +1,9 @@
 PyYAML
-dowhy
+# Upstream revisions used by the benchmark generator and harness.
+dowhy @ git+https://github.com/py-why/dowhy.git@cc23521127ba21ade40514539ae7b91db27ca54a
 httpx
 matplotlib
-mini-swe-agent
+mini-swe-agent @ git+https://github.com/SWE-agent/mini-swe-agent.git@2caffc565474b8856a323ff163ffb7ab98d1ef02
 networkx
 numpy
 omegaconf
@@ -13,4 +14,4 @@ python-dotenv
 scikit-learn
 scipy
 tavily-python
-y0
+y0 @ git+https://github.com/y0-causal-inference/y0.git@cc6644d3b470a1ab2a1eb9da4f0fdb0c843f5d3a

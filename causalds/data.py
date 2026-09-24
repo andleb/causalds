@@ -26,11 +26,11 @@ from scipy.special import logit
 from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import log_loss, mean_squared_error, r2_score, roc_auc_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .graph import get_node_roles, toposort
+from .graph import SampledGraph, get_node_roles, toposort
 from .utils import (
     deep_merge_dicts,
     ensure_list,
@@ -45,10 +45,6 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Minimal re-declaration (comment out this block if you already have SampledGraph from the sampler)
-from .graph import SampledGraph
-
 
 # ------------------------------
 # Mechanism configuration
@@ -394,6 +390,8 @@ class ObservationConfig:
     enabled: bool = True
     # Number of observed conceptual nodes to proxify.
     proxified_nodes_range: Tuple[int, int] = (1, 3)
+    # Include the observed outcome in the same random draw as other variables.
+    allow_outcome_proxy: bool = False
     # Proxy bundle dimensionality.
     # Sampled uniformly over the inclusive integer range in _sample_proxy_bundle.
     proxy_dim_range: Tuple[int, int] = (2, 10)
@@ -403,6 +401,10 @@ class ObservationConfig:
     local_info_window_fraction: float = 0.15
     # Number of support grid points for diagnostics.
     info_grid_size: int = 64
+    # Score binary measurements of binary conceptual variables on either the
+    # MI scale (nats) or the same standardized separation scale as continuous
+    # measurements. Raw MI is recorded in both cases.
+    binary_proxy_information_metric: str = "mutual_information"
     # Noise scale range for continuous proxy mechanisms.
     # Higher values = noisier proxies = harder recovery.
     # Higher values = noisier proxies = harder recovery.
@@ -466,6 +468,14 @@ class ObservationConfig:
 
     def validate(self) -> None:
         """Validate observation-model numeric ranges and constraints."""
+        if self.binary_proxy_information_metric not in {
+            "mutual_information",
+            "standardized_separation",
+        }:
+            raise ValueError(
+                "binary_proxy_information_metric must be mutual_information "
+                "or standardized_separation"
+            )
         range_specs = (
             ("proxified_nodes_range", self.proxified_nodes_range, 0),
             ("proxy_dim_range", self.proxy_dim_range, 1),
@@ -2217,19 +2227,43 @@ class SCM:
         seed: Optional[int] = None,
     ) -> float:
 
-        rng_seed = normalize_random_seed(seed or self.rng.randint(0, 10**9))
-        y1 = self.sample(n_mc, interventions={treatment: x1}, seed=rng_seed)[
-            outcome
-        ].mean()
-        y0 = self.sample(
-            n_mc,
-            interventions={treatment: x0},
-            seed=offset_random_seed(rng_seed, 1),
-        )[outcome].mean()
+        return self.true_effect_details(
+            treatment, outcome, x0=x0, x1=x1, n_mc=n_mc, seed=seed
+        )["value"]
 
-        val = float(y1 - y0)
+    def true_effect_details(
+        self,
+        treatment: str,
+        outcome: str,
+        x0: float = 0.0,
+        x1: float = 1.0,
+        n_mc: int = 200_000,
+        seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Monte Carlo ATE with common exogenous noise in both arms.
+
+        The exogenous noise arrays are drawn once and both interventions are
+        simulated from the same arrays, so the individual contrasts are paired
+        and their mean has far smaller Monte Carlo error than two independent
+        arms; the population estimand E[Y_{x1}] - E[Y_{x0}] is unchanged.
+        """
+        rng_seed = normalize_random_seed(seed or self.rng.randint(0, 10**9))
+        _, noise_df = self.sample_with_noise(n_mc, seed=rng_seed)
+        y1 = self.simulate_from_noise(
+            noise_data=noise_df, interventions={treatment: x1}, seed=rng_seed
+        )[outcome].to_numpy(dtype=float)
+        y0 = self.simulate_from_noise(
+            noise_data=noise_df, interventions={treatment: x0}, seed=rng_seed
+        )[outcome].to_numpy(dtype=float)
+        contrast = y1 - y0
+        val = float(np.mean(contrast))
+        mc_se = (
+            float(np.std(contrast, ddof=1) / np.sqrt(contrast.size))
+            if contrast.size > 1
+            else None
+        )
         logger.info(
-            "SCM.true_effect: ATE(%s->%s; %s vs %s) = %.6f (n_mc=%d)",
+            "SCM.true_effect: ATE(%s->%s; %s vs %s) = %.6f (n_mc=%d, common noise)",
             treatment,
             outcome,
             x1,
@@ -2237,7 +2271,12 @@ class SCM:
             val,
             n_mc,
         )
-        return val
+        return {
+            "value": val,
+            "mc_se": mc_se,
+            "n_mc": int(n_mc),
+            "arms": "common_noise",
+        }
 
 
 # ------------------------------
@@ -2372,7 +2411,17 @@ class DataGenerator:
         seed: Optional[int] = None,
     ) -> float:
         logger.debug("DataGenerator.true_ate: x0=%.3f, x1=%.3f, n_mc=%d", x0, x1, n_mc)
-        return self.scm.true_effect(
+        return self.true_ate_details(x0=x0, x1=x1, n_mc=n_mc, seed=seed)["value"]
+
+    def true_ate_details(
+        self,
+        x0: float = 0.0,
+        x1: float = 1.0,
+        n_mc: int = 200_000,
+        seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """ATE value with its Monte Carlo standard error (common-noise arms)."""
+        return self.scm.true_effect_details(
             self.sg.treatment,
             self.sg.outcome,
             x0=x0,
@@ -2443,10 +2492,12 @@ def _serialize_proxy_params(value: Any) -> Any:
     return repr(value)
 
 
-def _eligible_proxified_nodes(sg: SampledGraph) -> List[str]:
+def _eligible_proxified_nodes(
+    sg: SampledGraph, *, allow_outcome_proxy: bool = False
+) -> List[str]:
     """Return conceptually important observed nodes that may be proxified.
 
-    The basic benchmark variants keep the public outcome directly observed.
+    The outcome joins the eligible set when its observation config enables it.
     """
     observed = list(sg.observed_nodes or sg.graph.nodes())
     latent = set(sg.latent_nodes or [])
@@ -2466,7 +2517,9 @@ def _eligible_proxified_nodes(sg: SampledGraph) -> List[str]:
     return [
         node
         for node in observed
-        if node in eligible and node not in latent and node != sg.outcome
+        if node in eligible
+        and node not in latent
+        and (allow_outcome_proxy or node != sg.outcome)
     ]
 
 
@@ -2781,22 +2834,27 @@ def _grid_over_realized_support(
 def _compute_binary_latent_proxy_diagnostics(
     latent_values: np.ndarray,
     bundle: ProxyBundle,
+    config: Optional[ObservationConfig] = None,
 ) -> Dict[str, Any]:
     """Information diagnostics when the latent variable is binary.
 
     The local-regression approach used for continuous latents degenerates when
     the support is {0, 1}.  Instead we measure class separation per proxy:
       - Continuous proxy: squared standardized mean difference (Cohen's d^2).
-      - Binary proxy: mutual information via the 2x2 contingency table.
+      - Binary proxy: MI in nats, or Cohen's d^2 when configured. The latter
+        uses the same scale for both measurement types and does not shrink
+        solely because one conceptual class is rare. Raw MI is also recorded.
     The bundle score is the sum over proxies.
     """
     z = np.asarray(latent_values, dtype=float)
+    metric = (config or ObservationConfig()).binary_proxy_information_metric
     mask0 = z < 0.5
     mask1 = ~mask0
     n0, n1 = int(mask0.sum()), int(mask1.sum())
     if n0 < 2 or n1 < 2:
         return {
             "diagnostic_type": "binary_latent",
+            "binary_proxy_information_metric": metric,
             "bundle_score": 0.0,
             "min_information": 0.0,
             "average_information": 0.0,
@@ -2812,6 +2870,10 @@ def _compute_binary_latent_proxy_diagnostics(
     for spec in bundle.proxy_columns:
         vals = bundle.proxy_frame[spec.column_name].to_numpy(dtype=float)
         v0, v1 = vals[mask0], vals[mask1]
+        mu0, mu1 = float(np.mean(v0)), float(np.mean(v1))
+        var0, var1 = float(np.var(v0, ddof=1)), float(np.var(v1, ddof=1))
+        pooled_var = ((n0 - 1) * var0 + (n1 - 1) * var1) / max(n0 + n1 - 2, 1)
+        d_sq = (mu1 - mu0) ** 2 / max(pooled_var, 1e-8)
 
         if spec.proxy_type == "binary":
             # Mutual information from 2x2 table
@@ -2835,17 +2897,16 @@ def _compute_binary_latent_proxy_diagnostics(
             proxy_details[spec.column_name] = {
                 "proxy_type": "binary",
                 "mutual_information": float(mi),
+                "cohen_d_squared": float(d_sq),
+                "information_score": float(
+                    d_sq if metric == "standardized_separation" else mi
+                ),
                 "p_w1_z0": p_w1_z0,
                 "p_w1_z1": p_w1_z1,
             }
-            bundle_score += mi
+            bundle_score += d_sq if metric == "standardized_separation" else mi
         else:
             # Squared standardized mean difference (Cohen's d^2)
-            mu0, mu1 = float(np.mean(v0)), float(np.mean(v1))
-            var0, var1 = float(np.var(v0, ddof=1)), float(np.var(v1, ddof=1))
-            pooled_var = ((n0 - 1) * var0 + (n1 - 1) * var1) / max(n0 + n1 - 2, 1)
-            d_sq = (mu1 - mu0) ** 2 / max(pooled_var, 1e-8)
-
             proxy_details[spec.column_name] = {
                 "proxy_type": "continuous",
                 "cohen_d_squared": float(d_sq),
@@ -2859,6 +2920,7 @@ def _compute_binary_latent_proxy_diagnostics(
     # Use bundle_score at both grid points (binary latent has 2-point support).
     return {
         "diagnostic_type": "binary_latent",
+        "binary_proxy_information_metric": metric,
         "bundle_score": float(bundle_score),
         "grid": [0.0, 1.0],
         "bundle_information_grid": [bundle_score, bundle_score],
@@ -2886,7 +2948,7 @@ def _compute_proxy_information_diagnostics(
 
     # Binary latent: class-separation diagnostics instead of local regression.
     if unique_latent.size <= 2:
-        return _compute_binary_latent_proxy_diagnostics(latent_values, bundle)
+        return _compute_binary_latent_proxy_diagnostics(latent_values, bundle, config)
 
     grid = _grid_over_realized_support(latent_values, config.info_grid_size)
     window_size = max(
@@ -3037,6 +3099,7 @@ def _sample_proxy_bundle(
     """Sample and validate one proxy bundle for a latent node."""
     dim_lo, dim_hi = config.proxy_dim_range
     dim_lo, dim_hi = int(dim_lo), int(dim_hi)
+    best_diagnostics = None
 
     for attempt in range(1, int(config.max_bundle_resamples) + 1):
         n_dims = dim_hi if dim_lo == dim_hi else rng.randint(dim_lo, dim_hi + 1)
@@ -3080,13 +3143,20 @@ def _sample_proxy_bundle(
         )
         diagnostics["rejected_thresholds"] = failures
         diagnostics["sampling_attempt"] = attempt
+        if (
+            best_diagnostics is None
+            or diagnostics["average_information"]
+            > best_diagnostics["average_information"]
+        ):
+            best_diagnostics = diagnostics
         bundle.information_diagnostics = diagnostics
         if ok:
             return bundle
 
     raise ValueError(
         f"Failed to sample an informative proxy bundle for {latent_name!r} after "
-        f"{config.max_bundle_resamples} attempts"
+        f"{config.max_bundle_resamples} attempts; best bundle: "
+        f"{json.dumps(best_diagnostics['rejected_thresholds']) if best_diagnostics else 'none'}"
     )
 
 
@@ -3132,6 +3202,163 @@ def _safe_auc(y_true: np.ndarray, y_score: np.ndarray) -> Optional[float]:
     return float(roc_auc_score(y_true, y_score))
 
 
+def _fit_proxy_recovery_baseline(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    proxy_names: List[str],
+    single_proxy: bool,
+    is_binary: bool,
+    data_source: str,
+    config: ObservationConfig,
+    seed: int,
+) -> Dict[str, Any]:
+    """Fit one recovery baseline without using evaluation labels for selection."""
+    metrics = (
+        {"log_loss": None, "auc": None} if is_binary else {"rmse": None, "r2": None}
+    )
+    result = {
+        "status": "skipped",
+        "data_source": data_source,
+        "train_rows": len(y_train),
+        "model": "single_proxy_linear" if single_proxy else "gradient_boosting",
+        **metrics,
+    }
+    if len(y_train) < 2:
+        return {**result, "reason": "insufficient_training_rows"}
+    if len(y_test) == 0:
+        return {**result, "reason": "empty_evaluation_split"}
+    if not all(
+        np.isfinite(values).all() for values in (X_train, y_train, X_test, y_test)
+    ):
+        return {**result, "reason": "nonfinite_data"}
+    if is_binary and np.unique(y_train).size < 2:
+        return {**result, "reason": "single_class_training"}
+
+    try:
+        if single_proxy:
+            model = Pipeline(
+                [
+                    ("scale", StandardScaler()),
+                    (
+                        "model",
+                        (
+                            LogisticRegression(C=1.0, max_iter=1000, random_state=seed)
+                            if is_binary
+                            else LinearRegression()
+                        ),
+                    ),
+                ]
+            )
+            selected = 0
+            if len(proxy_names) > 1:
+                if is_binary:
+                    _, counts = np.unique(y_train, return_counts=True)
+                    n_folds = min(5, int(counts.min()))
+                    if n_folds < 2:
+                        return {**result, "reason": "insufficient_class_rows_for_cv"}
+                    cv = StratifiedKFold(
+                        n_splits=n_folds, shuffle=True, random_state=seed
+                    )
+                    scoring = "neg_log_loss"
+                else:
+                    n_folds = min(5, len(y_train))
+                    cv = KFold(n_splits=n_folds, shuffle=True, random_state=seed)
+                    scoring = "neg_mean_squared_error"
+                splits = list(cv.split(X_train, y_train))
+                scores = [
+                    float(
+                        cross_val_score(
+                            model,
+                            X_train[:, [i]],
+                            y_train,
+                            cv=splits,
+                            scoring=scoring,
+                            error_score="raise",
+                        ).mean()
+                    )
+                    for i in range(len(proxy_names))
+                ]
+                selected = int(np.argmax(scores))
+                result.update(
+                    selection_method="calibration_cv",
+                    selection_folds=n_folds,
+                    selection_metric="log_loss" if is_binary else "mean_squared_error",
+                    selection_loss=-scores[selected],
+                )
+            else:
+                result.update(selection_method="only_proxy", selection_folds=0)
+            result["proxy_name"] = proxy_names[selected]
+            X_train = X_train[:, [selected]]
+            X_test = X_test[:, [selected]]
+        else:
+            model_params = {
+                "n_estimators": config.baseline_n_estimators,
+                "max_depth": config.baseline_max_depth,
+                "learning_rate": config.baseline_learning_rate,
+                "subsample": 0.8,
+                "random_state": seed,
+            }
+            model_class = (
+                GradientBoostingClassifier if is_binary else GradientBoostingRegressor
+            )
+            model = model_class(**model_params)
+            result["model_params"] = model_params
+
+        model.fit(X_train, y_train)
+        metric_reasons = {}
+        if is_binary:
+            probabilities = model.predict_proba(X_test)[:, 1]
+            result["log_loss"] = float(
+                log_loss(y_test, np.clip(probabilities, 1e-6, 1 - 1e-6), labels=[0, 1])
+            )
+            result["auc"] = _safe_auc(y_test, probabilities)
+            if result["auc"] is None:
+                metric_reasons["auc"] = "single_class_evaluation"
+        else:
+            predictions = model.predict(X_test)
+            result["rmse"] = float(np.sqrt(mean_squared_error(y_test, predictions)))
+            if len(y_test) < 2:
+                metric_reasons["r2"] = "insufficient_evaluation_rows"
+            elif np.unique(y_test).size < 2:
+                metric_reasons["r2"] = "constant_evaluation_target"
+            else:
+                result["r2"] = float(r2_score(y_test, predictions))
+        result["status"] = "ok"
+        if metric_reasons:
+            result["metric_reasons"] = metric_reasons
+        return result
+    except ValueError as exc:
+        return {
+            **result,
+            "status": "failed",
+            "reason": "fit_or_score_failed",
+            "detail": str(exc),
+        }
+
+
+def _proxy_recovery_gap(
+    reference: Dict[str, Any],
+    comparison: Dict[str, Any],
+    *,
+    is_binary: bool,
+) -> Dict[str, Optional[float]]:
+    """Measure comparison gains; retain negative values and unavailable metrics."""
+    loss_name, score_name = ("log_loss", "auc") if is_binary else ("rmse", "r2")
+    loss_a, loss_b = reference.get(loss_name), comparison.get(loss_name)
+    score_a, score_b = reference.get(score_name), comparison.get(score_name)
+    return {
+        f"{loss_name}_reduction": (
+            None if loss_a is None or loss_b is None else float(loss_a - loss_b)
+        ),
+        f"{score_name}_gain": (
+            None if score_a is None or score_b is None else float(score_b - score_a)
+        ),
+    }
+
+
 def _compute_proxy_baseline_diagnostics(
     bundle: ProxyBundle,
     latent_values: np.ndarray,
@@ -3139,184 +3366,109 @@ def _compute_proxy_baseline_diagnostics(
     calibration_data: Optional[pd.DataFrame],
     config: ObservationConfig,
     *,
+    n_train: int,
+    calibration_indices: List[int],
     seed: int,
 ) -> Dict[str, Any]:
-    """Compute naive vs calibrated proxy recoverability diagnostics.
+    """Compare three recovery baselines on the scene's private test split.
 
-    The two baselines use different training data but share a common holdout
-    from the full dataset so their scores are directly comparable:
-
-    - **Naive** (lower bound): best single-proxy linear model trained on
-      the small public calibration set.  This is what a lazy agent would get.
-    - **Calibrated** (upper bound): multi-proxy GBM trained on the full
-      latent+proxy dataset.  This is the best-case recoverability that no
-      agent can exceed (they never see the full labels).
+    The single-proxy linear baseline and the multi-proxy calibration-only GBM
+    use exactly the released calibration labels. The private-trained GBM uses
+    all conceptual labels in the scene's training split. Both GBMs have the
+    same settings; neither model selection nor fitting uses test labels.
     """
     proxy_names = bundle.proxy_names()
-    missing = [c for c in proxy_names if c not in proxy_data.columns]
-    if missing or len(latent_values) < 8:
-        return {"status": "skipped", "reason": "insufficient_data"}
+    missing = [name for name in proxy_names if name not in proxy_data.columns]
+    if missing or not proxy_names:
+        return {"status": "skipped", "reason": "missing_proxy_columns"}
 
     X_full = proxy_data[proxy_names].to_numpy(dtype=float)
     y_full = np.asarray(latent_values, dtype=float)
-    row_ids = np.arange(len(y_full))
-
-    # Holdout from full data — shared evaluation set for both baselines.
-    test_size = max(50, int(round(len(y_full) * 0.2)))
-    test_size = min(test_size, len(y_full) - 2)
-    if test_size <= 1:
-        return {"status": "skipped", "reason": "too_few_rows_for_holdout"}
-
-    stratify = None
-    is_binary = str(bundle.latent_type).strip().lower() == "binary"
-    if is_binary and np.unique(y_full).size >= 2:
-        stratify = y_full
-
-    try:
-        full_train_idx, test_idx = train_test_split(
-            row_ids,
-            test_size=test_size,
-            random_state=seed,
-            stratify=stratify,
-        )
-    except ValueError:
-        full_train_idx, test_idx = train_test_split(
-            row_ids,
-            test_size=test_size,
-            random_state=seed,
-            stratify=None,
+    n_rows = len(y_full)
+    if len(X_full) != n_rows or not 0 <= n_train <= n_rows:
+        raise ValueError("Proxy diagnostic rows must match the conceptual scene split.")
+    calibration_positions = np.asarray(calibration_indices, dtype=int)
+    if (
+        len(np.unique(calibration_positions)) != len(calibration_positions)
+        or np.any(calibration_positions < 0)
+        or np.any(calibration_positions >= n_train)
+    ):
+        raise ValueError(
+            "Calibration positions must be unique rows inside the scene's training split."
         )
 
-    X_test = X_full[test_idx]
-    y_test = y_full[test_idx]
-
-    # --- Calibrated upper bound: GBM on full training data ---
-    X_full_train = X_full[full_train_idx]
-    y_full_train = y_full[full_train_idx]
-
-    # --- Naive lower bound: linear on calibration data only ---
-    # Use calibration rows that are NOT in the test set.
-    has_cal = (
-        calibration_data is not None
-        and bundle.latent_name in calibration_data.columns
-        and len(calibration_data) >= 4
-    )
-    if has_cal:
+    if calibration_data is None:
+        if len(calibration_positions):
+            raise ValueError(
+                "Calibration positions were provided without calibration data."
+            )
+        X_cal = np.empty((0, len(proxy_names)))
+        y_cal = np.empty(0)
+    else:
+        if len(calibration_data) != len(calibration_positions):
+            raise ValueError(
+                "Calibration data and source-row positions have different lengths."
+            )
         X_cal = calibration_data[proxy_names].to_numpy(dtype=float)
         y_cal = calibration_data[bundle.latent_name].to_numpy(dtype=float)
-    else:
-        # Fallback: use full train data for naive too (degrades to old behavior).
-        X_cal = X_full_train
-        y_cal = y_full_train
-
-    if is_binary:
-        if np.unique(y_full_train).size < 2 or np.unique(y_test).size < 2:
-            return {
-                "status": "skipped",
-                "reason": "binary_holdout_missing_class",
-                "holdout_row_positions": test_idx.tolist(),
-            }
-
-        # Naive: best single proxy, logistic, trained on calibration
-        naive_models = []
-        for i, proxy_name in enumerate(proxy_names):
-            model = Pipeline(
-                [
-                    ("scale", StandardScaler()),
-                    ("model", LogisticRegression(C=1.0, max_iter=1000)),
-                ]
+        if not (
+            np.array_equal(X_cal, X_full[calibration_positions], equal_nan=True)
+            and np.array_equal(y_cal, y_full[calibration_positions], equal_nan=True)
+        ):
+            raise ValueError(
+                "Calibration data does not match its original scene-row positions."
             )
-            model.fit(X_cal[:, [i]], y_cal)
-            prob = model.predict_proba(X_test[:, [i]])[:, 1]
-            ll = float(log_loss(y_test, np.clip(prob, 1e-6, 1 - 1e-6), labels=[0, 1]))
-            auc = _safe_auc(y_test, prob)
-            naive_models.append({"proxy_name": proxy_name, "log_loss": ll, "auc": auc})
-        naive_best = min(naive_models, key=lambda row: row["log_loss"])
 
-        # Calibrated: GBM on all proxies, trained on full data
-        multi = GradientBoostingClassifier(
-            n_estimators=config.baseline_n_estimators,
-            max_depth=config.baseline_max_depth,
-            learning_rate=config.baseline_learning_rate,
-            subsample=0.8,
-            random_state=seed,
+    X_test, y_test = X_full[n_train:], y_full[n_train:]
+    is_binary = str(bundle.latent_type).strip().lower() == "binary"
+    baselines = {}
+    for name, X_train, y_train, single_proxy, source in (
+        ("naive", X_cal, y_cal, True, "calibration"),
+        ("calibration_only", X_cal, y_cal, False, "calibration"),
+        (
+            "calibrated",
+            X_full[:n_train],
+            y_full[:n_train],
+            False,
+            "private_train_split",
+        ),
+    ):
+        baselines[name] = _fit_proxy_recovery_baseline(
+            X_train,
+            y_train,
+            X_test,
+            y_test,
+            proxy_names=proxy_names,
+            single_proxy=single_proxy,
+            is_binary=is_binary,
+            data_source=source,
+            config=config,
+            seed=seed,
         )
-        multi.fit(X_full_train, y_full_train)
-        prob_multi = multi.predict_proba(X_test)[:, 1]
-        calibrated = {
-            "log_loss": float(
-                log_loss(y_test, np.clip(prob_multi, 1e-6, 1 - 1e-6), labels=[0, 1])
-            ),
-            "auc": _safe_auc(y_test, prob_multi),
-        }
-        return {
-            "status": "ok",
-            "metric_type": "binary",
-            "naive_data_source": "calibration" if has_cal else "full",
-            "naive_train_rows": len(y_cal),
-            "calibrated_train_rows": len(y_full_train),
-            "holdout_row_positions": test_idx.tolist(),
-            "naive": naive_best,
-            "calibrated": calibrated,
-            "improvement_gap": {
-                "log_loss_reduction": naive_best["log_loss"] - calibrated["log_loss"],
-                "auc_gain": (
-                    None
-                    if naive_best["auc"] is None or calibrated["auc"] is None
-                    else float(calibrated["auc"] - naive_best["auc"])
-                ),
-            },
-        }
 
-    # --- Continuous ---
-    # Naive: best single proxy, OLS, trained on calibration
-    naive_models = []
-    for i, proxy_name in enumerate(proxy_names):
-        model = Pipeline(
-            [
-                ("scale", StandardScaler()),
-                ("model", LinearRegression()),
-            ]
-        )
-        model.fit(X_cal[:, [i]], y_cal)
-        pred = model.predict(X_test[:, [i]])
-        rmse = float(np.sqrt(mean_squared_error(y_test, pred)))
-        naive_models.append(
-            {
-                "proxy_name": proxy_name,
-                "rmse": rmse,
-                "r2": float(r2_score(y_test, pred)),
-            }
-        )
-    naive_best = min(naive_models, key=lambda row: row["rmse"])
-
-    # Calibrated: GBM on all proxies, trained on full data
-    multi = GradientBoostingRegressor(
-        n_estimators=config.baseline_n_estimators,
-        max_depth=config.baseline_max_depth,
-        learning_rate=config.baseline_learning_rate,
-        subsample=0.8,
-        random_state=seed,
-    )
-    multi.fit(X_full_train, y_full_train)
-    pred_multi = multi.predict(X_test)
-    calibrated = {
-        "rmse": float(np.sqrt(mean_squared_error(y_test, pred_multi))),
-        "r2": float(r2_score(y_test, pred_multi)),
-    }
+    any_available = any(result["status"] == "ok" for result in baselines.values())
     return {
-        "status": "ok",
-        "metric_type": "continuous",
-        "naive_data_source": "calibration" if has_cal else "full",
+        "status": "ok" if any_available else "skipped",
+        **({} if any_available else {"reason": "no_available_baselines"}),
+        "metric_type": "binary" if is_binary else "continuous",
+        "evaluation_source": "scene_test_split",
+        "evaluation_rows": len(y_test),
+        "diagnostic_seed": int(seed),
+        "naive_data_source": "calibration",
         "naive_train_rows": len(y_cal),
-        "calibrated_train_rows": len(y_full_train),
-        "holdout_row_positions": test_idx.tolist(),
-        "naive": naive_best,
-        "calibrated": calibrated,
-        "improvement_gap": {
-            "rmse_reduction": naive_best["rmse"] - calibrated["rmse"],
-            "r2_gain": float(calibrated["r2"] - naive_best["r2"]),
-        },
+        "calibration_only_train_rows": len(y_cal),
+        "calibrated_train_rows": n_train,
+        "holdout_row_positions": list(range(n_train, n_rows)),
+        **baselines,
+        "improvement_gap": _proxy_recovery_gap(
+            baselines["naive"], baselines["calibrated"], is_binary=is_binary
+        ),
+        "calibration_only_gap": _proxy_recovery_gap(
+            baselines["naive"], baselines["calibration_only"], is_binary=is_binary
+        ),
+        "label_budget_gap": _proxy_recovery_gap(
+            baselines["calibration_only"], baselines["calibrated"], is_binary=is_binary
+        ),
     }
 
 
@@ -3363,7 +3515,9 @@ class ObservationModel:
         colset = {str(col) for col in columns}
         eligible = [
             self._to_conceptual_name(str(node))
-            for node in _eligible_proxified_nodes(self.sg)
+            for node in _eligible_proxified_nodes(
+                self.sg, allow_outcome_proxy=self.config.allow_outcome_proxy
+            )
         ]
         eligible = [node for node in eligible if node in colset]
         eligible = [node for node in eligible if node not in self.true_latent_nodes]
@@ -3484,9 +3638,7 @@ class ObservationModel:
             ].reset_index(drop=True)
             calibration_data = pd.concat([public_subset, conceptual_subset], axis=1)
 
-        # Baseline diagnostics:
-        #   naive  = single-proxy linear trained on calibration (what a lazy agent gets)
-        #   calibrated = multi-proxy GBM trained on full data (upper bound)
+        # Fit calibration-only and private-trained baselines on a shared scene holdout.
         for offset, node in enumerate(proxified_nodes, start=1):
             bundle = proxy_bundles[node]
             bundle.baseline_diagnostics = _compute_proxy_baseline_diagnostics(
@@ -3495,6 +3647,8 @@ class ObservationModel:
                 proxy_data=public_data,
                 calibration_data=calibration_data,
                 config=self.config,
+                n_train=n_train,
+                calibration_indices=calibration_indices,
                 seed=offset_random_seed(self.seed, 97 * offset),
             )
 

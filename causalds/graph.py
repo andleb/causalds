@@ -34,6 +34,12 @@ from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import networkx as nx
+from dowhy.causal_identifier.adjustment_set import AdjustmentSet
+from dowhy.causal_identifier.auto_identifier import (
+    BackdoorAdjustment,
+    find_valid_adjustment_sets,
+)
+from dowhy.graph import check_valid_backdoor_set, do_surgery, get_descendants
 from networkx.algorithms.d_separation import is_d_separator, is_minimal_d_separator
 
 from .identification import has_population_ate_identifier, identify_population_ate
@@ -1791,6 +1797,20 @@ def get_node_roles(
     }
 
 
+def _eligible_adjustment_nodes(
+    G: nx.DiGraph,
+    treatment: str,
+    outcome: str,
+    observed_nodes: Optional[Iterable[str]],
+) -> List[str]:
+    """Return observed nondescendants in the caller's variable order."""
+    observed = G.nodes() if observed_nodes is None else observed_nodes
+    forbidden = get_descendants(G, [treatment]) | {treatment, outcome}
+    return [
+        node for node in dict.fromkeys(observed) if node in G and node not in forbidden
+    ]
+
+
 def is_valid_adjustment_set(
     G: nx.DiGraph,
     treatment: str,
@@ -1798,11 +1818,11 @@ def is_valid_adjustment_set(
     adjustment_set: Iterable[str],
     observed_nodes: Optional[Iterable[str]] = None,
 ) -> bool:
-    """Check if an adjustment set is valid for backdoor adjustment.
+    """Check the backdoor criterion for the total effect using DoWhy.
 
     A valid adjustment set Z satisfies:
     1. Z blocks all backdoor paths from treatment to outcome
-    2. Z does not contain any descendants of treatment that are not on the causal path
+    2. Z contains no descendants of treatment, including mediators
 
     Args:
         G: The causal DAG
@@ -1815,59 +1835,17 @@ def is_valid_adjustment_set(
         True if the adjustment set is valid
     """
     Z = set(adjustment_set)
-    obs = set(observed_nodes) if observed_nodes is not None else set(G.nodes())
-
-    # Check that Z contains only observed nodes
-    if not Z.issubset(obs):
-        logger.debug("Adjustment set contains unobserved nodes")
+    eligible = set(_eligible_adjustment_nodes(G, treatment, outcome, observed_nodes))
+    # DoWhy's separation check does not itself enforce descendant admissibility.
+    if not Z.issubset(eligible):
+        logger.debug("Adjustment set contains ineligible nodes")
         return False
 
-    # Check that Z doesn't contain treatment or outcome
-    if treatment in Z or outcome in Z:
-        logger.debug("Adjustment set contains treatment or outcome")
-        return False
-
-    # Check that Z doesn't contain descendants of treatment (except those on causal path)
-    descendants_t = nx.descendants(G, treatment)
-    # Find nodes on causal paths
-    on_causal_path = set()
-    if outcome in descendants_t:
-        try:
-            for path in nx.all_simple_paths(G, treatment, outcome):
-                on_causal_path.update(path[1:-1])
-        except nx.NetworkXNoPath:
-            pass
-
-    forbidden = descendants_t - on_causal_path - {outcome}
-    if Z & forbidden:
-        logger.debug("Adjustment set contains forbidden descendants of treatment")
-        return False
-
-    # Check if Z d-separates treatment and outcome when we remove all directed paths
-    # This is done by checking if conditioning on Z blocks all backdoor paths
-    # We use the moral graph approach: create a graph without T->Y edges
-    # and check d-separation
-
-    # Create graph without direct causal paths from treatment to outcome
-    H = G.copy()
-
-    # Remove all edges on causal paths from treatment
-    edges_to_remove = []
-    for path in nx.all_simple_paths(G, treatment, outcome):
-        for i in range(len(path) - 1):
-            edges_to_remove.append((path[i], path[i + 1]))
-
-    for u, v in edges_to_remove:
-        if H.has_edge(u, v):
-            H.remove_edge(u, v)
-
-    # Now check if Z d-separates treatment from outcome in H
-    # If outcome is still reachable from treatment, there are unblocked backdoor paths
-    try:
-        return is_d_separator(H, {treatment}, {outcome}, Z)
-    except Exception:
-        # Fallback: if d-separation check fails, assume invalid
-        return False
+    # Retain latent nodes and remove only edges leaving treatment.
+    backdoor_graph = do_surgery(G, [treatment], remove_outgoing_edges=True)
+    return check_valid_backdoor_set(
+        G, [treatment], [outcome], Z, new_graph=backdoor_graph
+    )["is_dseparated"]
 
 
 def list_valid_adjustment_sets(
@@ -1875,60 +1853,59 @@ def list_valid_adjustment_sets(
     treatment: str,
     outcome: str,
     observed_nodes: Optional[List[str]] = None,
-    max_size: int = 5,
-    max_sets: int = 100,
+    max_size: Optional[int] = None,
+    max_sets: Optional[int] = None,
 ) -> List[List[str]]:
-    """Enumerate valid backdoor adjustment sets.
+    """Enumerate valid backdoor adjustment sets with DoWhy.
+
+    Enumeration is complete by default, including valid nonminimal sets and
+    the empty set. Ground-truth callers must leave the output limits unset.
 
     Args:
         G: The causal DAG
         treatment: Treatment node ID
         outcome: Outcome node ID
         observed_nodes: List of observed nodes (if None, all nodes are observed)
-        max_size: Maximum size of adjustment sets to consider
-        max_sets: Maximum number of sets to return
+        max_size: Optional maximum size of returned sets (None includes all sizes)
+        max_sets: Optional maximum number of sets to return (None returns all)
 
     Returns:
         List of valid adjustment sets (each as a sorted list of node IDs)
     """
-    obs = list(observed_nodes) if observed_nodes is not None else list(G.nodes())
+    obs = list(G.nodes()) if observed_nodes is None else list(observed_nodes)
+    candidates = _eligible_adjustment_nodes(G, treatment, outcome, obs)
+    backdoor_graph = do_surgery(G, [treatment], remove_outgoing_edges=True)
+    backdoor_sets = []
 
-    # Exclude treatment and outcome from candidates
-    candidates = [n for n in obs if n not in (treatment, outcome)]
+    # The lower-level enumerator only checks nonempty subsets.
+    if check_valid_backdoor_set(
+        G, [treatment], [outcome], [], new_graph=backdoor_graph
+    )["is_dseparated"]:
+        backdoor_sets.append(AdjustmentSet(AdjustmentSet.BACKDOOR, []))
 
-    # Get descendants of treatment (forbidden to adjust for)
-    descendants_t = nx.descendants(G, treatment)
-
-    # Get nodes on causal paths (allowed even if descendants)
-    on_causal_path = set()
-    if outcome in descendants_t:
-        try:
-            for path in nx.all_simple_paths(G, treatment, outcome):
-                on_causal_path.update(path[1:-1])
-        except nx.NetworkXNoPath:
-            pass
-
-    # Filter candidates: remove forbidden descendants
-    forbidden = descendants_t - on_causal_path - {outcome}
-    candidates = [n for n in candidates if n not in forbidden]
-
-    valid_sets = []
-
-    # Check empty set first
-    if is_valid_adjustment_set(G, treatment, outcome, set(), obs):
-        valid_sets.append([])
-
-    # Enumerate subsets of increasing size
-    for size in range(1, min(max_size + 1, len(candidates) + 1)):
-        if len(valid_sets) >= max_sets:
-            break
-
-        for subset in it.combinations(candidates, size):
-            if len(valid_sets) >= max_sets:
-                break
-
-            if is_valid_adjustment_set(G, treatment, outcome, set(subset), obs):
-                valid_sets.append(sorted(subset))
+    # identify_backdoor prunes irrelevant covariates, which can still occur in
+    # valid nonminimal sets. Supply every eligible covariate for count targets.
+    backdoor_sets, _ = find_valid_adjustment_sets(
+        graph=G,
+        action_nodes=[treatment],
+        outcome_nodes=[outcome],
+        observed_nodes=obs,
+        backdoor_paths=None,
+        bdoor_graph=backdoor_graph,
+        dseparation_algo="default",
+        backdoor_sets=backdoor_sets,
+        filt_eligible_variables=candidates,
+        backdoor_adjustment=BackdoorAdjustment.BACKDOOR_EXHAUSTIVE,
+        # Cover the entire power set rather than DoWhy's default iteration cap.
+        max_iterations=2 ** len(candidates),
+    )
+    valid_sets = [sorted(s.get_adjustment_variables()) for s in backdoor_sets]
+    # Preserve the existing order: increasing size, then caller variable order.
+    valid_sets.sort(key=len)
+    if max_size is not None:
+        valid_sets = [s for s in valid_sets if len(s) <= max_size]
+    if max_sets is not None:
+        valid_sets = valid_sets[:max_sets]
 
     logger.debug(
         "Found %d valid adjustment sets for %s -> %s",
@@ -1944,7 +1921,7 @@ def list_minimal_adjustment_sets(
     treatment: str,
     outcome: str,
     observed_nodes: Optional[List[str]] = None,
-    max_sets: int = 50,
+    max_sets: Optional[int] = None,
 ) -> List[List[str]]:
     """Find minimal valid backdoor adjustment sets.
 
@@ -1955,15 +1932,13 @@ def list_minimal_adjustment_sets(
         treatment: Treatment node ID
         outcome: Outcome node ID
         observed_nodes: List of observed nodes (if None, all nodes are observed)
-        max_sets: Maximum number of sets to return
+        max_sets: Optional maximum number of sets to return (None returns all)
 
     Returns:
         List of minimal valid adjustment sets
     """
-    # Get all valid sets (up to a reasonable size)
-    all_valid = list_valid_adjustment_sets(
-        G, treatment, outcome, observed_nodes, max_size=5, max_sets=500
-    )
+    # Derive minimal sets from the same complete collection used for counts.
+    all_valid = list_valid_adjustment_sets(G, treatment, outcome, observed_nodes)
 
     if not all_valid:
         return []
@@ -1974,7 +1949,7 @@ def list_minimal_adjustment_sets(
     # Filter to minimal sets
     minimal = []
     for candidate in all_valid:
-        if len(minimal) >= max_sets:
+        if max_sets is not None and len(minimal) >= max_sets:
             break
 
         candidate_set = frozenset(candidate)
@@ -2077,23 +2052,12 @@ def get_forbidden_conditioning_vars(
 
     Returns:
         Dict with keys:
-            - descendants: descendants of treatment that would block causal effect
+            - descendants: treatment descendants, excluding outcome, forbidden by
+              the backdoor criterion for the total effect
             - colliders: collider nodes (would open backdoor paths if conditioned on)
     """
-    # Descendants of treatment (excluding those on causal path to outcome)
-    descendants_t = nx.descendants(G, treatment)
-
-    # Find nodes on causal paths
-    on_causal_path = set()
-    if outcome in descendants_t:
-        try:
-            for path in nx.all_simple_paths(G, treatment, outcome):
-                on_causal_path.update(path[1:-1])
-        except nx.NetworkXNoPath:
-            pass
-
-    # Forbidden descendants (would bias the estimate)
-    forbidden_desc = sorted(descendants_t - on_causal_path - {outcome})
+    # Every treatment descendant is forbidden, including causal-path mediators.
+    forbidden_desc = sorted(get_descendants(G, [treatment]) - {outcome})
 
     # Find colliders via v-structures (proper structural definition)
     colliders = get_collider_nodes(G, treatment, outcome)

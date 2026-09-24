@@ -384,6 +384,7 @@ data:
   observation_config:
     enabled: true                   # Enable proxy observation modeling
     proxified_nodes_range: [ 1, 3 ]  # Number of conceptual observed nodes to proxify
+    allow_outcome_proxy: false      # Include the outcome in the eligible random draw when enabled
     proxy_dim_range: [ 2, 10 ]       # Number of proxy columns per proxified conceptual node
     # NOTE: this controls the intrinsic difficulty of the proxy recovery problem most directly.
     # Default SCM mechanisms produce signal ~1.3 std; noise 1.0-3.0 gives SNR ~0.4-1.3
