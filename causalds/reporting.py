@@ -821,6 +821,44 @@ def save_observation_diagnostics_json(
         json.dump(slim, f, indent=2, default=str)
 
 
+RECOVERY_SERIES = ("naive", "calibration_only", "calibrated")
+
+
+def observation_recovery_scores(
+    obs_metadata: Dict[str, Any], series: tuple = RECOVERY_SERIES
+) -> List[Dict[str, Any]]:
+    """Per measured conceptual variable, the R²/AUC of each recovery fit and its training rows.
+
+    Returns one dict per variable with ``node``, ``metric`` ("R²" or "AUC"),
+    ``scores`` (NaN where a fit is unavailable), and ``train_rows`` (None where
+    unrecorded). Variables without any finite score are skipped.
+    """
+    rows = []
+    for node, bundle in obs_metadata.get("bundles", {}).items():
+        baseline = bundle.get("baseline_diagnostics", {})
+        metric = "auc" if baseline.get("metric_type") == "binary" else "r2"
+        scores, train_rows = {}, {}
+        for name in series:
+            result = baseline.get(name) or {}
+            value = result.get(metric)
+            scores[name] = (
+                float(value) if value is not None and np.isfinite(value) else np.nan
+            )
+            train_rows[name] = result.get(
+                "train_rows", baseline.get(f"{name}_train_rows")
+            )
+        if any(np.isfinite(value) for value in scores.values()):
+            rows.append(
+                {
+                    "node": node,
+                    "metric": "AUC" if metric == "auc" else "R²",
+                    "scores": scores,
+                    "train_rows": train_rows,
+                }
+            )
+    return rows
+
+
 def save_observation_diagnostics_plot(
     obs_metadata: Dict[str, Any],
     output_path: Path,
@@ -832,10 +870,6 @@ def save_observation_diagnostics_plot(
     Unavailable metrics leave gaps in that group. The output suffix selects
     PNG or PDF; ``title=None`` omits the title for paper-figure exports.
     """
-    bundles = obs_metadata.get("bundles", {})
-    if not bundles:
-        return
-
     series = (
         ("naive", "Naive (single proxy, linear, on calibration)", "#86b6ef"),
         (
@@ -849,34 +883,24 @@ def save_observation_diagnostics_plot(
             "#2a78d6",
         ),
     )
-    nodes = []
-    scores = {name: [] for name, _, _ in series}
-    train_counts = {name: set() for name, _, _ in series}
-    metric_labels = []
-    for node, bundle in bundles.items():
-        baseline = bundle.get("baseline_diagnostics", {})
-        metric = "auc" if baseline.get("metric_type") == "binary" else "r2"
-        values = {}
-        for name, _, _ in series:
-            result = baseline.get(name) or {}
-            value = result.get(metric)
-            values[name] = (
-                float(value) if value is not None and np.isfinite(value) else np.nan
-            )
-        if not any(np.isfinite(value) for value in values.values()):
-            continue
-        label = "AUC" if metric == "auc" else "R²"
-        nodes.append(f"{textwrap.fill(node, width=26)} ({label})")
-        metric_labels.append(label)
-        for name, _, _ in series:
-            scores[name].append(values[name])
-            result = baseline.get(name) or {}
-            count = result.get("train_rows", baseline.get(f"{name}_train_rows"))
-            if count is not None:
-                train_counts[name].add(int(count))
-
-    if not nodes:
+    rows = observation_recovery_scores(
+        obs_metadata, tuple(name for name, _, _ in series)
+    )
+    if not rows:
         return
+    nodes = [
+        f"{textwrap.fill(row['node'], width=26)} ({row['metric']})" for row in rows
+    ]
+    metric_labels = [row["metric"] for row in rows]
+    scores = {name: [row["scores"][name] for row in rows] for name, _, _ in series}
+    train_counts = {
+        name: {
+            int(row["train_rows"][name])
+            for row in rows
+            if row["train_rows"][name] is not None
+        }
+        for name, _, _ in series
+    }
 
     color_band = "#f0efec"
     color_axis = "#c3c2b7"
