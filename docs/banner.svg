@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title desc">
+  <title id="title">CausalDS</title>
+  <desc id="desc">Benchmarking causal reasoning in data-science agents. Association, intervention, and counterfactuals.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FAF9FF"/>
+      <stop offset="1" stop-color="#F5F1EB"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" x2="1">
+      <stop stop-color="#6B5ECF"/>
+      <stop offset="0.62" stop-color="#6B5ECF"/>
+      <stop offset="1" stop-color="#D95F02"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#6B5ECF" opacity="0.12"/>
+    </pattern>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8" fill="none" stroke="#8C80BE" stroke-width="1.8"/>
+    </marker>
+    <marker id="orange-arrow" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8" fill="none" stroke="#D95F02" stroke-width="1.8"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="340" rx="22" fill="url(#background)"/>
+  <rect x="730" y="24" width="438" height="290" fill="url(#dots)"/>
+  <path d="M22 338H1178" stroke="url(#accent)" stroke-width="4"/>
+  <g font-family="Avenir Next, Avenir, Helvetica, Arial, sans-serif">
+    <text x="54" y="57" fill="#625D6C" font-size="15" font-weight="600" letter-spacing="3">CAUSAL REASONING × DATA SCIENCE</text>
+    <text x="48" y="157" fill="#393340" font-size="100" font-weight="750" letter-spacing="-5">Causal<tspan fill="#6B5ECF">DS</tspan></text>
+    <text x="54" y="203" fill="#534C60" font-size="26">Benchmarking causal reasoning</text>
+    <text x="54" y="237" fill="#534C60" font-size="26">in data-science agents</text>
+    <g font-size="16" fill="#534C60">
+      <circle cx="60" cy="290" r="5" fill="#6B5ECF"/>
+      <text x="75" y="296">Association</text>
+      <circle cx="218" cy="290" r="5" fill="#D95F02"/>
+      <text x="233" y="296">Intervention</text>
+      <circle cx="382" cy="290" r="5" fill="#527D79"/>
+      <text x="397" y="296">Counterfactuals</text>
+    </g>
+    <g fill="none" stroke="#8C80BE" stroke-width="2.3" marker-end="url(#arrow)">
+      <path d="M901 91 833 156"/>
+      <path d="M937 91 1005 156"/>
+      <path d="M839 190 900 251"/>
+      <path d="M1000 190 939 251"/>
+    </g>
+    <path d="M852 175H983" fill="none" stroke="#D95F02" stroke-width="3" marker-end="url(#orange-arrow)"/>
+    <g fill="#FAF9FF" stroke="#6B5ECF" stroke-width="2.5">
+      <circle cx="919" cy="72" r="27" stroke-dasharray="5 5"/>
+      <circle cx="823" cy="175" r="29"/>
+      <circle cx="919" cy="272" r="29"/>
+    </g>
+    <circle cx="1016" cy="175" r="31" fill="#FFF2D9" stroke="#D95F02" stroke-width="2.5"/>
+    <g text-anchor="middle" font-size="24" font-weight="600" fill="#6B5ECF">
+      <text x="919" y="80">U</text>
+      <text x="823" y="183">X</text>
+      <text x="919" y="280">Z</text>
+    </g>
+    <text x="1016" y="183" text-anchor="middle" font-size="26" font-weight="600" fill="#D95F02">Y</text>
+  </g>
+</svg>
