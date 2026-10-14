@@ -12,7 +12,9 @@ import textwrap
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+import matplotlib.pyplot as plt
 import networkx as nx
+import numpy as np
 
 if TYPE_CHECKING:
     from .var_mapping import MappingResult
@@ -806,11 +808,9 @@ def save_observation_diagnostics_json(
     """Persist observation-model diagnostics as JSON for post-mortem analysis.
 
     Keeps per-node summary stats (min/avg information, sampling attempts,
-    baseline R²/AUC, gap, proxy column specs) but strips dense grid arrays
+    baseline R²/AUC, training counts, gaps, proxy column specs) but strips dense grid arrays
     and calibration indices to keep the file compact.
     """
-    import json
-
     bundles = obs_metadata.get("bundles", {})
     if not bundles:
         return
@@ -821,120 +821,142 @@ def save_observation_diagnostics_json(
         json.dump(slim, f, indent=2, default=str)
 
 
+RECOVERY_SERIES = ("naive", "calibration_only", "calibrated")
+
+
+def observation_recovery_scores(
+    obs_metadata: Dict[str, Any], series: tuple = RECOVERY_SERIES
+) -> List[Dict[str, Any]]:
+    """Per measured conceptual variable, the R²/AUC of each recovery fit and its training rows.
+
+    Returns one dict per variable with ``node``, ``metric`` ("R²" or "AUC"),
+    ``scores`` (NaN where a fit is unavailable), and ``train_rows`` (None where
+    unrecorded). Variables without any finite score are skipped.
+    """
+    rows = []
+    for node, bundle in obs_metadata.get("bundles", {}).items():
+        baseline = bundle.get("baseline_diagnostics", {})
+        metric = "auc" if baseline.get("metric_type") == "binary" else "r2"
+        scores, train_rows = {}, {}
+        for name in series:
+            result = baseline.get(name) or {}
+            value = result.get(metric)
+            scores[name] = (
+                float(value) if value is not None and np.isfinite(value) else np.nan
+            )
+            train_rows[name] = result.get(
+                "train_rows", baseline.get(f"{name}_train_rows")
+            )
+        if any(np.isfinite(value) for value in scores.values()):
+            rows.append(
+                {
+                    "node": node,
+                    "metric": "AUC" if metric == "auc" else "R²",
+                    "scores": scores,
+                    "train_rows": train_rows,
+                }
+            )
+    return rows
+
+
 def save_observation_diagnostics_plot(
     obs_metadata: Dict[str, Any],
     output_path: Path,
     title: Optional[str] = "Observation model: proxy recoverability diagnostic",
 ) -> None:
-    """Save a bar chart of naive vs calibrated proxy recoverability per node.
+    """Plot single-proxy, calibration-only, and private-trained recovery scores.
 
-    Produces a horizontal grouped bar chart with naive (single-proxy linear)
-    and calibrated (multi-proxy GBM) scores, plus the gap annotation.
-    The output format follows the ``output_path`` suffix (PNG for pipeline
-    diagnostics, PDF for vector/print use). ``title=None`` omits the in-figure
-    title, e.g. when a surrounding caption already carries it.
+    Each conceptual variable has one group of bars, scored by R² or AUC.
+    Unavailable metrics leave gaps in that group. The output suffix selects
+    PNG or PDF; ``title=None`` omits the title for paper-figure exports.
     """
-    bundles = obs_metadata.get("bundles", {})
-    if not bundles:
+    series = (
+        ("naive", "Naive (single proxy, linear, on calibration)", "#86b6ef"),
+        (
+            "calibration_only",
+            "Calibration only (all proxies, GBM, on calibration)",
+            "#36a89a",
+        ),
+        (
+            "calibrated",
+            "Private trained (all proxies, GBM, on private training data)",
+            "#2a78d6",
+        ),
+    )
+    rows = observation_recovery_scores(
+        obs_metadata, tuple(name for name, _, _ in series)
+    )
+    if not rows:
         return
+    nodes = [
+        f"{textwrap.fill(row['node'], width=26)} ({row['metric']})" for row in rows
+    ]
+    metric_labels = [row["metric"] for row in rows]
+    scores = {name: [row["scores"][name] for row in rows] for name, _, _ in series}
+    train_counts = {
+        name: {
+            int(row["train_rows"][name])
+            for row in rows
+            if row["train_rows"][name] is not None
+        }
+        for name, _, _ in series
+    }
 
-    nodes = []
-    naive_scores = []
-    cal_scores = []
-    metric_labels = []
-
-    for node, b in bundles.items():
-        bl = b.get("baseline_diagnostics", {})
-        if bl.get("status") != "ok":
-            continue
-        metric_type = bl.get("metric_type", "continuous")
-        if metric_type == "binary":
-            naive_val = bl.get("naive", {}).get("auc")
-            cal_val = bl.get("calibrated", {}).get("auc")
-            label = "AUC"
-        else:
-            naive_val = bl.get("naive", {}).get("r2")
-            cal_val = bl.get("calibrated", {}).get("r2")
-            label = "R²"
-
-        if naive_val is None or cal_val is None:
-            continue
-
-        nodes.append(textwrap.fill(node, width=26))
-        naive_scores.append(float(naive_val))
-        cal_scores.append(float(cal_val))
-        metric_labels.append(label)
-
-    if not nodes:
-        return
-
-    import matplotlib.pyplot as plt
-    import numpy as np
-
-    # Two shades of one hue for the bound pair; neutral band; ink for text.
-    color_naive = "#86b6ef"
-    color_cal = "#2a78d6"
     color_band = "#f0efec"
     color_axis = "#c3c2b7"
     color_grid = "#e1e0d9"
     color_ink = "#52514e"
     color_muted = "#898781"
-
     n = len(nodes)
     y_pos = np.arange(n)
-    bar_h = 0.32
+    bar_h = 0.22
+    fig, ax = plt.subplots(figsize=(6.8, 0.9 * n + 1.3))
 
-    fig, ax = plt.subplots(figsize=(4.6, 0.72 * n + 1.1))
-
-    # Target operating window for the upper bound (calibrated score)
+    # Reference window for the private-trained recovery diagnostic.
     ax.axvspan(0.3, 0.8, color=color_band, zorder=0)
     ax.axvline(0.3, color=color_axis, lw=0.8, zorder=1)
     ax.axvline(0.8, color=color_axis, lw=0.8, zorder=1)
+    for offset, (name, label, color) in zip((-0.24, 0.0, 0.24), series):
+        if not np.isfinite(scores[name]).any():
+            continue
+        counts = train_counts[name]
+        if counts:
+            lo, hi = min(counts), max(counts)
+            count_label = f"{lo:,}" if lo == hi else f"{lo:,}–{hi:,}"
+            label = f"{label}; n={count_label}"
+        ax.barh(y_pos + offset, scores[name], bar_h, label=label, color=color, zorder=2)
 
-    # Bars
-    ax.barh(
-        y_pos - bar_h / 2 - 0.02,
-        naive_scores,
-        bar_h,
-        label="Naive (single proxy, linear, on calibration)",
-        color=color_naive,
-        zorder=2,
-    )
-    ax.barh(
-        y_pos + bar_h / 2 + 0.02,
-        cal_scores,
-        bar_h,
-        label="Calibrated (all proxies, GBM, on full data)",
-        color=color_cal,
-        zorder=2,
-    )
-
-    # Gap annotation at the end of the longer bar
+    # The annotation retains the private-trained minus single-proxy comparison.
     for i in range(n):
-        hi = max(naive_scores[i], cal_scores[i])
-        gap = cal_scores[i] - naive_scores[i]
-        sign = "+" if gap >= 0 else ""
+        naive, private = scores["naive"][i], scores["calibrated"][i]
+        if not np.isfinite(naive) or not np.isfinite(private):
+            continue
+        hi = max(values[i] for values in scores.values() if np.isfinite(values[i]))
+        gap = private - naive
         ax.text(
             hi + 0.02,
             y_pos[i],
-            f"Δ={sign}{gap:.3f} {metric_labels[i]}",
+            f"Δ(private−naive)={gap:+.3f} {metric_labels[i]}",
             va="center",
             fontsize=7,
             color=color_ink,
         )
 
-    # Band labels at bottom
-    ax.text(0.15, -0.62, "too hard", ha="center", fontsize=6.5, color=color_muted)
-    ax.text(0.55, -0.62, "target range", ha="center", fontsize=6.5, color=color_muted)
-    ax.text(0.95, -0.62, "too easy", ha="center", fontsize=6.5, color=color_muted)
-
+    ax.text(0.15, -0.65, "too hard", ha="center", fontsize=6.5, color=color_muted)
+    ax.text(0.55, -0.65, "target range", ha="center", fontsize=6.5, color=color_muted)
+    ax.text(0.95, -0.65, "too easy", ha="center", fontsize=6.5, color=color_muted)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(nodes, fontsize=8)
-    ax.set_xlabel("R² / AUC  (higher = easier to recover latent)", fontsize=8)
+    ax.set_xlabel(
+        "R² / AUC  (higher = easier to recover conceptual variable)", fontsize=8
+    )
     if title:
         ax.set_title(title, fontsize=9)
-    ax.set_xlim(0.0, 1.15)
-    ax.set_ylim(-1.0, n - 0.5 + 0.5)
+    finite_scores = [
+        value for values in scores.values() for value in values if np.isfinite(value)
+    ]
+    ax.set_xlim(min(0.0, min(finite_scores) - 0.05), 1.15)
+    ax.set_ylim(-1.0, n)
     ax.tick_params(axis="x", labelsize=7.5, color=color_axis)
     ax.tick_params(axis="y", length=0)
     ax.grid(axis="x", color=color_grid, lw=0.6)
@@ -944,8 +966,8 @@ def save_observation_diagnostics_plot(
     ax.spines["bottom"].set_color(color_axis)
     handles, labels = ax.get_legend_handles_labels()
     fig.legend(
-        handles[::-1],
-        labels[::-1],
+        handles,
+        labels,
         fontsize=6.5,
         frameon=False,
         loc="upper center",

@@ -5,6 +5,11 @@ Generate a benchmark report from existing run results.
 Useful for retroactively generating reports from old runs after updating
 the report template or grading logic.
 
+Re-grading merges final and partial outcome snapshots, grades recorded tasks,
+and excludes terminal endpoint failures. Model failures remain graded. Raw
+outcome snapshots are preserved. Use --all-exam-tasks for an answer-only refresh
+without saved-outcome filtering.
+
 Usage:
     python exp/generate_report_from_results.py <run_dir> [--regrade]
 
@@ -36,15 +41,19 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 # Add parent directory to path for imports
-parent_dir = Path(__file__).parent.parent
+parent_dir = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(parent_dir))
 
 from causalds.exam_builder import Exam, ExamItem
 from causalds.grader import (
     GradeReport,
+    _build_summary,
+    enrich_grades_with_exam,
     generate_report,
     grade_exam,
+    load_exam_items,
     load_grade_report,
+    load_run_agent_result,
 )
 from causalds.utils import json_safe
 from exp.run_benchmark import enrich_agent_result_with_saved_diagnostics
@@ -68,6 +77,8 @@ def _load_exam(run_dir: Path, benchmark_dir: Path) -> Exam:
             response_schema=it.get("response_schema"),
             inputs=it.get("inputs", {}),
             scoring_key=it.get("scoring_key", ""),
+            observation_variant=it.get("observation_variant"),
+            scene_structure_label=it.get("scene_structure_label"),
             answer_file_stem=it.get("answer_file_stem"),
         )
         for it in exam_raw["items"]
@@ -85,23 +96,26 @@ def regrade_from_scratch(
     run_dir: Path,
     benchmark_dir: Path,
     task_ids: list[str] | None = None,
+    recorded_only: bool = True,
 ) -> GradeReport:
     """Re-grade from workspace/answers using fresh grading code.
 
     Args:
         run_dir: Path to benchmark run directory
         benchmark_dir: Path to benchmark data directory
+        recorded_only: Select recorded outcomes and exclude endpoint failures.
         task_ids: If provided, only re-grade these tasks
                   (format: scene_000011_prediction__point_predictor).
                   Other tasks keep their existing grades from grade_report.json.
     """
     exam = _load_exam(run_dir, benchmark_dir)
     answers_dir = run_dir / "workspace" / "answers"
+    agent_result = load_run_agent_result(run_dir)
+    outcomes = agent_result["task_results"] if recorded_only else None
 
     if task_ids:
         # Selective re-grading: keep existing grades, replace only specified tasks
         existing = load_grade_report(run_dir)
-
         # Re-grade only specified tasks
         selective_exam = Exam(
             exam_id=exam.exam_id,
@@ -118,7 +132,17 @@ def regrade_from_scratch(
             print(f"Warning: no matching tasks found for: {task_ids}")
             return existing
 
-        fresh = grade_exam(selective_exam, answers_dir, benchmark_dir)
+        selected_keys = {(it.scene_id, it.task_id) for it in selective_exam.items}
+        fresh = grade_exam(
+            selective_exam,
+            answers_dir,
+            benchmark_dir,
+            task_results=(
+                [t for t in outcomes if (t["scene_id"], t["task_id"]) in selected_keys]
+                if outcomes is not None
+                else None
+            ),
+        )
         fresh_by_key = {
             f"{g.scene_id}_{g.task_id.replace('.', '_')}": g for g in fresh.grades
         }
@@ -130,18 +154,25 @@ def regrade_from_scratch(
             if key in fresh_by_key:
                 merged_grades.append(fresh_by_key[key])
                 print(f"  Re-graded: {key}")
-            else:
+            elif (g.scene_id, g.task_id) not in selected_keys:
                 merged_grades.append(g)
+        merged_keys = {(g.scene_id, g.task_id) for g in merged_grades}
+        merged_grades.extend(
+            g for g in fresh.grades if (g.scene_id, g.task_id) not in merged_keys
+        )
 
         # Rebuild summary from merged grades
-        from causalds.grader import _build_summary
-
         report = GradeReport(
             grades=merged_grades, summary=_build_summary(merged_grades)
         )
+        # A selective refresh does not establish coverage for untouched tasks.
+        report.summary["selective_regrade"] = task_ids
     else:
-        # Full re-grade
-        report = grade_exam(exam, answers_dir, benchmark_dir)
+        report = grade_exam(exam, answers_dir, benchmark_dir, task_results=outcomes)
+
+    enrich_grades_with_exam(report.grades, load_exam_items(run_dir / "exam.json"))
+    if "evaluation" in report.summary:
+        report.summary["evaluation"]["result_sources"] = agent_result["result_sources"]
 
     # Save updated grade report
     with open(run_dir / "grade_report.json", "w") as f:
@@ -150,11 +181,17 @@ def regrade_from_scratch(
     return report
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Generate benchmark report from existing run results"
     )
     parser.add_argument("run_dir", type=str, help="Path to benchmark run directory")
+    parser.add_argument(
+        "--all-exam-tasks",
+        action="store_true",
+        help="Grade every exam item, including items without a saved task outcome. "
+        "Default: grade saved outcomes and exclude terminal endpoint failures.",
+    )
     parser.add_argument(
         "--regrade",
         action="store_true",
@@ -174,7 +211,7 @@ def main():
         help="Only re-grade specific tasks (e.g., scene_000011_R2_B). Requires --regrade.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
     if not run_dir.exists():
@@ -182,8 +219,7 @@ def main():
         sys.exit(1)
 
     # Load metadata
-    with open(run_dir / "agent_result.json") as f:
-        agent_result = json.load(f)
+    agent_result = load_run_agent_result(run_dir)
     run_config_yaml = run_dir / "run_config.yaml"
     run_config_json = run_dir / "run_config.json"
     if run_config_yaml.exists():
@@ -213,7 +249,12 @@ def main():
             print(f"Selectively re-grading {len(task_ids)} tasks: {task_ids}")
         else:
             print(f"Re-grading all tasks from {run_dir / 'workspace' / 'answers'}...")
-        report = regrade_from_scratch(run_dir, benchmark_dir, task_ids=task_ids)
+        report = regrade_from_scratch(
+            run_dir,
+            benchmark_dir,
+            task_ids=task_ids,
+            recorded_only=not args.all_exam_tasks,
+        )
         print(f"Updated grade_report.json")
     else:
         report = load_grade_report(run_dir)
@@ -222,9 +263,17 @@ def main():
     benchmark_dir_str = args.benchmark_dir or run_config.get("benchmark_dir", "")
 
     # Generate markdown report
+    graded_keys = {(g.scene_id, g.task_id) for g in report.grades}
+    agent_result["task_results"] = [
+        t
+        for t in agent_result["task_results"]
+        if (t["scene_id"], t["task_id"]) in graded_keys
+    ]
+    for key in ("cost", "n_calls", "elapsed_seconds"):
+        agent_result[key] = sum(
+            t.get(key, 0) or 0 for t in agent_result["task_results"]
+        )
     agent_result = enrich_agent_result_with_saved_diagnostics(agent_result, run_dir)
-    with open(run_dir / "agent_result.json", "w") as f:
-        json.dump(json_safe(agent_result), f, indent=2, ensure_ascii=False)
 
     run_metadata = {
         "benchmark_dir": benchmark_dir_str,
@@ -243,6 +292,14 @@ def main():
 
     model_name = run_config.get("model", "")
     md = generate_report(report, model_name=model_name, run_metadata=run_metadata)
+    coverage = report.summary.get("evaluation")
+    if coverage:
+        md = (
+            f"**Grading coverage:** {coverage['n_graded']}/{coverage['n_exam']} tasks; "
+            f"{coverage['n_endpoint_excluded']} endpoint failures excluded; "
+            f"{coverage['n_without_outcome']} without a saved outcome; "
+            f"{coverage['n_model_failures']} model failures retained.\n\n" + md
+        )
 
     # Write report
     md_path = run_dir / "benchmark_report.md"

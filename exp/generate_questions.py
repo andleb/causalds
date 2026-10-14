@@ -32,16 +32,19 @@ warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 import argparse
 import copy
+import hashlib
 import json
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 from dotenv import load_dotenv
 from omegaconf import ListConfig, OmegaConf
 
@@ -53,6 +56,7 @@ sys.path.insert(0, str(parent_dir / "causalds"))
 from causalds import data as cd
 from causalds import graph as cg
 from causalds import llm_client as cl
+from causalds import serialization
 from causalds.question_generation import (
     generate_ground_truth,
     generate_tasks,
@@ -70,10 +74,9 @@ from causalds.utils import (
     offset_random_seed,
 )
 from causalds.var_mapping import MappingResult, run_variable_mapping
+from causalds.verbalization_story import StoryResult
+from causalds.verbalization_story import run_story_generation as _run_story
 from causalds.web_search import configure_web_search_backend
-
-if TYPE_CHECKING:
-    from causalds.verbalization_story import StoryResult
 
 # Configure logging
 logging.basicConfig(
@@ -132,8 +135,6 @@ def derive_scene_seed(base_seed: Optional[int], scene_idx: int) -> int:
     This ensures reproducibility when a seed is provided, but allows
     non-deterministic runs when seed is not specified.
     """
-    import hashlib
-
     if base_seed is None:
         base_seed = int.from_bytes(os.urandom(4), "little")
 
@@ -172,8 +173,6 @@ def resolve_observation_settings(
 
 def derive_observation_variant_seed(base_seed: int, observation_variant: str) -> int:
     """Derive a deterministic seed offset for one observation variant."""
-    import hashlib
-
     digest = hashlib.blake2b(
         f"{base_seed}:{observation_variant}".encode("utf-8"),
         digest_size=4,
@@ -512,8 +511,6 @@ def run_story_generation(
 
     This is a simplified version that generates a story from the mapping.
     """
-    from causalds.verbalization_story import run_story_generation as _run_story
-
     allowed_keys = {
         "model",
         "serialization_format",
@@ -589,8 +586,6 @@ def make_fallback_story_result(
     base_result: Optional["StoryResult"] = None,
 ) -> "StoryResult":
     """Attach a fallback story to an existing or new StoryResult."""
-    from causalds.verbalization_story import StoryResult
-
     fallback_story = generate_fallback_story(mapping_result)
     response_text = json.dumps(
         {
@@ -1240,6 +1235,7 @@ def main():
         Path(args.config) if args.config else None
     )
     cfg = sections["cfg"]
+    config_path = sections["config_path"]
     bench_cfg = sections["benchmark"]
     graph_cfg = sections["graph"]
     data_cfg = sections["data"]

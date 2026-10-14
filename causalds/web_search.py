@@ -32,7 +32,6 @@ try:
     # Package name: tavily-python; module import: tavily
     from tavily import TavilyClient  # type: ignore
 except Exception:
-    logger.warning("tavily-python package not found. Tavily web search will not work.")
     TavilyClient = None  # type: ignore
 
 

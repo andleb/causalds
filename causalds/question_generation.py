@@ -505,7 +505,7 @@ def compute_valid_backdoor_sets(
     outcome: str,
     observed_nodes: List[str],
 ) -> List[List[str]]:
-    """Compute valid backdoor adjustment sets.
+    """Compute all valid backdoor adjustment sets without enumeration limits.
 
     Args:
         G: The causal DAG
@@ -516,9 +516,7 @@ def compute_valid_backdoor_sets(
     Returns:
         List of valid adjustment sets (each as a sorted list of node IDs)
     """
-    return list_valid_adjustment_sets(
-        G, treatment, outcome, observed_nodes, max_size=5, max_sets=100
-    )
+    return list_valid_adjustment_sets(G, treatment, outcome, observed_nodes)
 
 
 def compute_forbidden_conditioning(
@@ -890,6 +888,14 @@ def resolve_treatment_contrast(
     return resolved_x0, resolved_x1, meta
 
 
+def _mc_standard_error(values: np.ndarray) -> Optional[float]:
+    """Monte Carlo standard error of a mean over the units used for a target."""
+    values = np.asarray(values, dtype=float)
+    if values.size < 2:
+        return None
+    return float(np.std(values, ddof=1) / np.sqrt(values.size))
+
+
 def compute_ett_ground_truth(
     sg: SampledGraph,
     datagen: DataGenerator,
@@ -919,7 +925,19 @@ def compute_ett_ground_truth(
         dtype=float
     )
     valid_mask = np.isfinite(treatment_vals)
-    treated_mask = valid_mask & np.isclose(treatment_vals, float(x1), atol=1e-8)
+    # Exact matching defines the treated group only for discrete treatments
+    # (binary or a few levels containing x1). A continuous treatment always uses
+    # the nearest-neighbor window below: np.isclose has a relative tolerance of
+    # 1e-5, so a continuous draw lands within it with a probability that grows
+    # with n, and the target would then average over one or two units.
+    levels = np.unique(treatment_vals[valid_mask])
+    discrete_treatment = len(levels) <= 10 and bool(
+        np.any(np.isclose(levels, float(x1), atol=1e-8))
+    )
+    if discrete_treatment:
+        treated_mask = valid_mask & np.isclose(treatment_vals, float(x1), atol=1e-8)
+    else:
+        treated_mask = np.zeros_like(valid_mask, dtype=bool)
     n_treated = int(np.sum(treated_mask))
     treated_definition = "exact_match_x1"
 
@@ -935,14 +953,16 @@ def compute_ett_ground_truth(
     )[outcome].to_numpy()
     diff = y1 - y0
     if n_treated > 0:
-        value = float(np.mean(diff[treated_mask]))
+        used = diff[treated_mask]
+        value = float(np.mean(used))
     else:
         valid_idx = np.where(valid_mask)[0]
         if valid_idx.size == 0:
             logger.warning(
                 "compute_ett_ground_truth: no valid observed treatment values; falling back to population mean"
             )
-            value = float(np.mean(diff))
+            used = diff
+            value = float(np.mean(used))
             treated_definition = "population_fallback"
         else:
             # NOTE: Continuous treatments rarely have exact X=x1 matches.
@@ -955,7 +975,8 @@ def compute_ett_ground_truth(
             treated_mask[nearest_idx] = True
             n_treated = int(np.sum(treated_mask))
             treated_definition = f"nearest_{k}_to_x1"
-            value = float(np.mean(diff[treated_mask]))
+            used = diff[treated_mask]
+            value = float(np.mean(used))
             logger.info(
                 "compute_ett_ground_truth: no exact X=x1 matches (x1=%s); used %d nearest units",
                 x1,
@@ -964,12 +985,16 @@ def compute_ett_ground_truth(
 
     return {
         "value": value,
+        "mc_se": _mc_standard_error(used),
         "sign": _counterfactual_sign(value),
         "x0": float(x0),
         "x1": float(x1),
         "n_mc": int(n_units),
         "n_treated": n_treated,
         "treated_definition": treated_definition,
+        # Population mean of the same paired contrasts (common noise in both arms).
+        "population_paired_mean": float(np.mean(diff)),
+        "population_paired_mc_se": _mc_standard_error(diff),
     }
 
 
@@ -1006,10 +1031,12 @@ def compute_nde_ground_truth(
         inner_nodes=mediators,
         seed=seed + 1,
     )[outcome].to_numpy()
-    value = float(np.mean(y_1_m0 - y_0_m0))
+    contrast = y_1_m0 - y_0_m0
+    value = float(np.mean(contrast))
 
     return {
         "value": value,
+        "mc_se": _mc_standard_error(contrast),
         "sign": _counterfactual_sign(value),
         "x0": float(x0),
         "x1": float(x1),
@@ -1051,10 +1078,12 @@ def compute_nie_ground_truth(
         inner_nodes=mediators,
         seed=seed + 1,
     )[outcome].to_numpy()
-    value = float(np.mean(y_0_m1 - y_0_m0))
+    contrast = y_0_m1 - y_0_m0
+    value = float(np.mean(contrast))
 
     return {
         "value": value,
+        "mc_se": _mc_standard_error(contrast),
         "sign": _counterfactual_sign(value),
         "x0": float(x0),
         "x1": float(x1),
@@ -1149,12 +1178,15 @@ def generate_ground_truth(
     forbidden = compute_forbidden_conditioning(G, treatment, outcome)
     identification = compute_identification_info(sg)
 
-    # Compute true ATE
+    # Compute true ATE (common exogenous noise in both arms)
     try:
-        true_ate_value = datagen.true_ate(x0=x0, x1=x1, n_mc=ate_mc_samples, seed=seed)
+        true_ate_details = datagen.true_ate_details(
+            x0=x0, x1=x1, n_mc=ate_mc_samples, seed=seed
+        )
     except Exception as e:
         logger.warning("Failed to compute true ATE: %s", e)
-        true_ate_value = None
+        true_ate_details = {"value": None}
+    true_ate_value = true_ate_details.get("value")
 
     causal_info = {
         "valid_backdoor_sets": valid_backdoor,
@@ -1169,6 +1201,7 @@ def generate_ground_truth(
             "x0": x0,
             "x1": x1,
             "value": true_ate_value,
+            **{k: v for k, v in true_ate_details.items() if k != "value"},
         },
         "identification": identification,
         "identification_named": {

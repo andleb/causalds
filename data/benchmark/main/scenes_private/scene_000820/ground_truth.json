@@ -110,7 +110,10 @@
     "true_ate": {
       "x0": -0.4219613731859869,
       "x1": 0.714673273790656,
-      "value": -0.26577503746750497
+      "value": -0.2461790580907056,
+      "mc_se": 0.0008140484192824209,
+      "n_mc": 200000,
+      "arms": "common_noise"
     },
     "identification": {
       "identifiable": false,
@@ -24239,13 +24242,16 @@
     }
   },
   "ett": {
-    "value": -0.39204562101472723,
+    "value": -0.3956176637218882,
+    "mc_se": 0.0026089230373547365,
     "sign": "-",
     "x0": -0.4219613731859869,
     "x1": 0.714673273790656,
-    "n_mc": 20000,
-    "n_treated": 2000,
-    "treated_definition": "nearest_2000_to_x1"
+    "n_mc": 200000,
+    "n_treated": 20000,
+    "treated_definition": "nearest_20000_to_x1",
+    "population_paired_mean": -0.2467488615048032,
+    "population_paired_mc_se": 0.0008146768474153561
   },
   "metadata": {
     "motif": "iv",
@@ -50506,8 +50512,8 @@
         }
       }
     },
-    "ground_truth_refreshed_at": "2026-06-13T18:32:01.743775",
-    "ground_truth_refresh_scope": "R2 identification, forbidden controls, R3 identifiability, outcome stats"
+    "ground_truth_refreshed_at": "2026-09-20T21:20:12.270796",
+    "ground_truth_refresh_scope": "R2 identification, forbidden controls, R3 identifiability, outcome stats, ATE (common-noise arms) and R3 effect targets recomputed with 200,000 Monte Carlo draws"
   },
   "outcome_stats": {
     "std": 1.247685079635811,
